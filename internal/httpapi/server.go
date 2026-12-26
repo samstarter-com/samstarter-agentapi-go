@@ -17,6 +17,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const maxRequestBodyBytes int64 = 4 << 20
+
 type Backend interface {
 	Ready(context.Context) error
 	StartEnrollment(context.Context, EnrollmentStartRequest) (EnrollmentStartResponse, error)
@@ -134,9 +136,10 @@ func (server *Server) authorizeCompanyCheck(next http.HandlerFunc) http.HandlerF
 		}
 		body := []byte{}
 		if request.Body != nil {
+			request.Body = http.MaxBytesReader(writer, request.Body, maxRequestBodyBytes)
 			body, err = io.ReadAll(request.Body)
 			if err != nil {
-				writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "could not read agent request"})
+				writeRequestBodyError(writer, err)
 				return
 			}
 			request.Body = io.NopCloser(bytes.NewReader(body))
@@ -272,18 +275,31 @@ func (server *Server) writeResponse(writer http.ResponseWriter, request *http.Re
 }
 
 func decodeJSON(writer http.ResponseWriter, request *http.Request, destination any) bool {
-	request.Body = http.MaxBytesReader(writer, request.Body, 4<<20)
+	request.Body = http.MaxBytesReader(writer, request.Body, maxRequestBodyBytes)
 	decoder := json.NewDecoder(request.Body)
 	if err := decoder.Decode(destination); err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
+		writeRequestBodyError(writer, err)
 		return false
 	}
 	var extra any
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "request body must contain one JSON value"})
+		if err != nil {
+			writeRequestBodyError(writer, err)
+		} else {
+			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "request body must contain one JSON value"})
+		}
 		return false
 	}
 	return true
+}
+
+func writeRequestBodyError(writer http.ResponseWriter, err error) {
+	var maxBytesError *http.MaxBytesError
+	if errors.As(err, &maxBytesError) {
+		writeJSON(writer, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body exceeds the maximum size"})
+		return
+	}
+	writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid or unreadable request body"})
 }
 
 func pathUUID(writer http.ResponseWriter, request *http.Request, parameter string) (uuid.UUID, bool) {

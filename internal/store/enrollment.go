@@ -240,8 +240,20 @@ func validateEnrollmentMachine(codeCompany, existingCompany uuid.UUID, disabled 
 }
 
 func (store *SQLServer) PurgeAgentRequestNonces(ctx context.Context, olderThan time.Time) error {
-	_, err := store.db.ExecContext(ctx, `DELETE FROM dbo.AgentRequestNonces WHERE UsedAt < @p1`, olderThan)
-	return err
+	const batchSize = 1000
+	for {
+		result, err := store.db.ExecContext(ctx, `DELETE TOP (1000) FROM dbo.AgentRequestNonces WHERE UsedAt < @p1`, olderThan)
+		if err != nil {
+			return err
+		}
+		deleted, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if deleted < batchSize {
+			return nil
+		}
+	}
 }
 
 func (store *SQLServer) fingerprintCredential(credential string) string {
