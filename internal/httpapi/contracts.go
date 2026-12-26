@@ -1,9 +1,15 @@
 package httpapi
 
 import (
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
+)
+
+var (
+	ErrEnrollmentInvalid   = errors.New("invalid or expired enrollment code")
+	ErrAgentAuthentication = errors.New("agent credential or signature is invalid")
 )
 
 type EnrollmentStartRequest struct {
