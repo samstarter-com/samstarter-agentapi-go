@@ -38,6 +38,7 @@ func main() {
 		Addr:              address,
 		Handler:           httpapi.NewWithEnrollment(backend, requireEnrollment),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -49,6 +50,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go runNoncePurge(ctx, backend)
 	select {
 	case err := <-serverErrors:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -59,6 +61,36 @@ func main() {
 		defer cancel()
 		if err := server.Shutdown(shutdownContext); err != nil {
 			log.Printf("graceful shutdown failed: %v", err)
+		}
+	}
+}
+
+const (
+	noncePurgeInterval = 5 * time.Minute
+	nonceRetention     = 10 * time.Minute
+	noncePurgeTimeout  = time.Minute
+)
+
+type noncePurger interface {
+	PurgeAgentRequestNonces(context.Context, time.Time) error
+}
+
+func runNoncePurge(ctx context.Context, backend noncePurger) {
+	ticker := time.NewTicker(noncePurgeInterval)
+	defer ticker.Stop()
+
+	for {
+		purgeContext, cancel := context.WithTimeout(ctx, noncePurgeTimeout)
+		err := backend.PurgeAgentRequestNonces(purgeContext, time.Now().UTC().Add(-nonceRetention))
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			log.Printf("purge expired agent request nonces: %v", err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
 }

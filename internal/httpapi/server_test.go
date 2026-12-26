@@ -303,3 +303,20 @@ func TestMutationOperationalErrorReturns500(t *testing.T) {
 		t.Fatalf("mutation database failure returned HTTP %d", response.Code)
 	}
 }
+
+func TestStrictRouteRejectsOversizedBodyBeforeAuthentication(t *testing.T) {
+	backend := &fakeBackend{}
+	handler := NewWithEnrollment(backend, true)
+	request := httptest.NewRequest(http.MethodPut, "/agent/api/machines", strings.NewReader(strings.Repeat(" ", int(maxRequestBodyBytes+1))))
+	request.Header.Set("X-Agent-Device-ID", "11111111-1111-4111-8111-111111111111")
+	request.Header.Set("X-Agent-Credential", "unverified")
+	request.Header.Set("X-Agent-Timestamp", fmt.Sprintf("%d", time.Now().Unix()))
+	request.Header.Set("X-Agent-Nonce", "test-nonce")
+	request.Header.Set("X-Agent-Signature", "test-signature")
+
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusRequestEntityTooLarge || backend.called["agent.verify"] != 0 {
+		t.Fatalf("oversized body returned HTTP %d, verification calls = %d", response.Code, backend.called["agent.verify"])
+	}
+}
