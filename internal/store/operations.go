@@ -166,9 +166,11 @@ SELECT Id, CompanyId, CurrentDomainUserId FROM dbo.Machines WITH (UPDLOCK, HOLDL
 		return response(15, "machine lookup failed", uuid.Nil), err
 	}
 
-	if request.User.IsEmpty && currentUserID.Valid {
-		if _, err := tx.ExecContext(ctx, `UPDATE dbo.Machines SET CurrentDomainUserId=NULL WHERE Id=@p1`, machinePK); err != nil {
-			return response(15, "user update failed", uuid.Nil), err
+	if request.User.IsEmpty {
+		if currentUserID.Valid {
+			if _, err := tx.ExecContext(ctx, `UPDATE dbo.Machines SET CurrentDomainUserId=NULL WHERE Id=@p1`, machinePK); err != nil {
+				return response(15, "user update failed", uuid.Nil), err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return response(15, "user update failed", uuid.Nil), err

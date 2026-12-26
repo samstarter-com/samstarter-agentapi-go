@@ -56,3 +56,16 @@ func TestValidateEnrollmentMachine(t *testing.T) {
 		t.Fatal("disabled machine should be rejected")
 	}
 }
+
+func TestSupportedSoftwareStatus(t *testing.T) {
+	for _, status := range []int{1, 2} {
+		if !supportedSoftwareStatus(status) {
+			t.Errorf("status %d should be supported", status)
+		}
+	}
+	for _, status := range []int{0, 3, -1} {
+		if supportedSoftwareStatus(status) {
+			t.Errorf("status %d should not be supported", status)
+		}
+	}
+}

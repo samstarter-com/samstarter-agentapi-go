@@ -193,10 +193,11 @@ GROUP BY su.Id, a.MachineCount`, companyID).Scan(&companyPK, &machineLimit, &mac
 	machineID := machine.UniqueID
 	var machinePK int
 	var existingCompanyPK int
+	var existingProcessorID sql.NullInt64
 	var disabled bool
 	machineIsNew := machineID == uuid.Nil
 	if machineID != uuid.Nil {
-		err = tx.QueryRowContext(ctx, `SELECT Id, IsDisabled, CompanyId FROM dbo.Machines WITH (UPDLOCK, HOLDLOCK) WHERE UniqueId=@p1`, machineID).Scan(&machinePK, &disabled, &existingCompanyPK)
+		err = tx.QueryRowContext(ctx, `SELECT Id, IsDisabled, CompanyId, ProcessorId FROM dbo.Machines WITH (UPDLOCK, HOLDLOCK) WHERE UniqueId=@p1`, machineID).Scan(&machinePK, &disabled, &existingCompanyPK, &existingProcessorID)
 		if errors.Is(err, sql.ErrNoRows) {
 			var deleted bool
 			checkErr := tx.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.DeletedMachines WHERE UniqueId=@p1) THEN 1 ELSE 0 END`, machineID).Scan(&deleted)
@@ -227,17 +228,17 @@ GROUP BY su.Id, a.MachineCount`, companyID).Scan(&companyPK, &machineLimit, &mac
 		return responseError(22, "machine registration quota exceeded")
 	}
 
-	manufacturerID, err := ensureManufacturer(ctx, tx, machine.Processor.Manufacturer.Name)
-	if err != nil {
-		return response(1, "processor registration failed", uuid.Nil), fmt.Errorf("ensure processor manufacturer: %w", err)
-	}
-	processorID, err := insertProcessor(ctx, tx, machine.Processor, manufacturerID)
-	if err != nil {
-		return response(1, "processor registration failed", uuid.Nil), fmt.Errorf("insert processor: %w", err)
-	}
-
 	now := time.Now().UTC()
+	var processorID int
 	if machineIsNew {
+		manufacturerID, err := ensureManufacturer(ctx, tx, machine.Processor.Manufacturer.Name)
+		if err != nil {
+			return response(1, "processor registration failed", uuid.Nil), fmt.Errorf("ensure processor manufacturer: %w", err)
+		}
+		processorID, err = insertProcessor(ctx, tx, machine.Processor, manufacturerID)
+		if err != nil {
+			return response(1, "processor registration failed", uuid.Nil), fmt.Errorf("insert processor: %w", err)
+		}
 		if machineID == uuid.Nil {
 			machineID, err = uuid.NewRandom()
 			if err != nil {
@@ -259,6 +260,10 @@ VALUES (@p1,@p2,@p3,@p4,@p5,@p6,@p7,@p8,@p9,@p10,@p9,@p11,0,@p11,@p11,NULL,NULL,
 			return response(1, "machine registration failed", uuid.Nil), fmt.Errorf("insert machine: %w", err)
 		}
 	} else {
+		processorID, err = updateOrInsertMachineProcessor(ctx, tx, machinePK, existingProcessorID, machine.Processor)
+		if err != nil {
+			return response(1, "processor registration failed", machineID), fmt.Errorf("update machine processor: %w", err)
+		}
 		_, err = tx.ExecContext(ctx, `
 UPDATE dbo.Machines SET Name=@p1, MonitorCount=@p2, MonitorsSameDisplayFormat=@p3,
     MouseButtons=@p4, ScreenOrientation=@p5, ProcessorCount=@p6, MemoryTotalCapacity=@p7,
@@ -310,6 +315,33 @@ INSERT INTO dbo.Processors (ProcessorId, DeviceID, SocketDesignation, Is64BitPro
 OUTPUT inserted.Id VALUES (@p1,@p2,@p3,@p4,@p5)`, processor.ProcessorID, processor.DeviceID,
 		processor.SocketDesignation, processor.Is64BitProcess, manufacturerID).Scan(&processorID)
 	return processorID, err
+}
+
+func updateOrInsertMachineProcessor(ctx context.Context, tx *sql.Tx, machineID int, currentProcessorID sql.NullInt64, processor httpapi.Processor) (int, error) {
+	manufacturerID, err := ensureManufacturer(ctx, tx, processor.Manufacturer.Name)
+	if err != nil {
+		return 0, err
+	}
+	if currentProcessorID.Valid {
+		result, err := tx.ExecContext(ctx, `
+UPDATE dbo.Processors
+SET ProcessorId=@p1, DeviceID=@p2, SocketDesignation=@p3, Is64BitProcess=@p4, ManufacturerId=@p5
+WHERE Id=@p6
+  AND NOT EXISTS (SELECT 1 FROM dbo.Machines WHERE ProcessorId=@p6 AND Id<>@p7)`,
+			processor.ProcessorID, processor.DeviceID, processor.SocketDesignation,
+			processor.Is64BitProcess, manufacturerID, currentProcessorID.Int64, machineID)
+		if err != nil {
+			return 0, err
+		}
+		updated, err := result.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		if updated > 0 {
+			return int(currentProcessorID.Int64), nil
+		}
+	}
+	return insertProcessor(ctx, tx, processor, manufacturerID)
 }
 
 func insertNetworkAdapters(ctx context.Context, tx *sql.Tx, machineID int, adapters []httpapi.NetworkAdapter) error {

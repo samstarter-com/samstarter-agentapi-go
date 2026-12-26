@@ -32,12 +32,12 @@ func (store *SQLServer) SetSoftware(ctx context.Context, request httpapi.Softwar
 
 	now := time.Now().UTC()
 	for _, change := range request.Softwares {
+		if !supportedSoftwareStatus(change.Status) {
+			continue
+		}
 		softwareID, err := ensureSoftware(ctx, tx, change.Software, now)
 		if err != nil {
 			return response(14, "software catalog update failed", uuid.Nil), err
-		}
-		if change.Status != 1 && change.Status != 2 {
-			continue
 		}
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO dbo.MachineSoftwareHistories (MachineId, SoftwareId, Status, InstallDate, CreatedOn, ModifiedOn)
@@ -68,6 +68,10 @@ AND ((InstallDate=@p3) OR (InstallDate IS NULL AND @p3 IS NULL))`, machineID, so
 		return response(14, "software update failed", uuid.Nil), err
 	}
 	return response(0, "", uuid.Nil), nil
+}
+
+func supportedSoftwareStatus(status int) bool {
+	return status == 1 || status == 2
 }
 
 func ensureSoftware(ctx context.Context, tx *sql.Tx, software httpapi.Software, now time.Time) (int, error) {
