@@ -18,17 +18,22 @@ import (
 	"github.com/google/uuid"
 )
 
+var (
+	errAgentMachineUnauthorized = errors.New("agent credential is not authorized for this machine")
+	errAgentCompanyUnauthorized = errors.New("agent credential is not authorized for this company")
+)
+
 func (store *SQLServer) StartEnrollment(ctx context.Context, request httpapi.EnrollmentStartRequest) (httpapi.EnrollmentStartResponse, error) {
 	code := strings.TrimSpace(request.EnrollmentCode)
 	if code == "" {
-		return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, errors.New("invalid enrollment request")
+		return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, httpapi.ErrEnrollmentInvalid
 	}
 	publicKey, err := base64.RawStdEncoding.DecodeString(request.PublicKey)
 	if err != nil || len(publicKey) != ed25519.PublicKeySize {
 		publicKey, err = base64.StdEncoding.DecodeString(request.PublicKey)
 	}
 	if err != nil || len(publicKey) != ed25519.PublicKeySize {
-		return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, errors.New("invalid public key")
+		return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, httpapi.ErrEnrollmentInvalid
 	}
 
 	codeHashBytes := sha256.Sum256([]byte(code))
@@ -48,18 +53,41 @@ SELECT CompanyUniqueId, ExpiresAt, UsedOn, RevokedOn
 FROM dbo.AgentEnrollmentCodes WITH (UPDLOCK, HOLDLOCK)
 WHERE CodeHash=@p1`, codeHash).Scan(&codeCompany, &codeExpires, &codeUsed, &codeRevoked)
 	if errors.Is(err, sql.ErrNoRows) {
-		return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, errors.New("enrollment code not found")
+		return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, httpapi.ErrEnrollmentInvalid
 	}
 	if err != nil {
 		return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, err
 	}
 	if codeCompany == uuid.Nil || codeUsed.Valid || codeRevoked.Valid || codeExpires.Before(now) {
-		return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, errors.New("enrollment code is invalid or expired")
+		return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, httpapi.ErrEnrollmentInvalid
 	}
 
 	machineID := request.MachineUniqueID
 	if machineID == uuid.Nil {
 		machineID = uuid.New()
+	}
+	if request.MachineUniqueID != uuid.Nil {
+		var existingCompany uuid.UUID
+		var disabled bool
+		err = tx.QueryRowContext(ctx, `
+SELECT su.UniqueId, m.IsDisabled
+FROM dbo.Machines AS m
+JOIN dbo.StructureUnits AS su ON su.Id=m.CompanyId
+WHERE m.UniqueId=@p1`, machineID).Scan(&existingCompany, &disabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			var deleted bool
+			checkErr := tx.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.DeletedMachines WHERE UniqueId=@p1) THEN 1 ELSE 0 END`, machineID).Scan(&deleted)
+			if checkErr != nil {
+				return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, checkErr
+			}
+			if deleted {
+				return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, httpapi.ErrEnrollmentInvalid
+			}
+		} else if err != nil {
+			return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, err
+		} else if err := validateEnrollmentMachine(codeCompany, existingCompany, disabled); err != nil {
+			return httpapi.EnrollmentStartResponse{Response: httpapi.Response{Code: 1}}, err
+		}
 	}
 	credentialBytes := make([]byte, 32)
 	if _, err := rand.Read(credentialBytes); err != nil {
@@ -98,11 +126,11 @@ VALUES (@p1,@p2,@p3,@p4,@p5,@p6,@p7,NULL)`,
 func (store *SQLServer) VerifyAgentRequest(ctx context.Context, deviceID, credential, method, path, timestamp, nonce, bodyHash, signatureText string) (httpapi.AgentAuth, error) {
 	machineID, err := uuid.Parse(deviceID)
 	if err != nil {
-		return httpapi.AgentAuth{}, errors.New("invalid agent device ID")
+		return httpapi.AgentAuth{}, httpapi.ErrAgentAuthentication
 	}
 	credential = strings.TrimSpace(credential)
 	if credential == "" || nonce == "" || bodyHash == "" {
-		return httpapi.AgentAuth{}, errors.New("missing agent authentication fields")
+		return httpapi.AgentAuth{}, httpapi.ErrAgentAuthentication
 	}
 	credentialHashBytes := sha256.Sum256([]byte(credential))
 	credentialHash := hex.EncodeToString(credentialHashBytes[:])
@@ -124,13 +152,13 @@ SELECT Id, CompanyUniqueId, MachineUniqueId, PublicKeyBase64, ExpiresAt, Revoked
 FROM dbo.AgentMachineCredentials WITH (UPDLOCK, HOLDLOCK)
 WHERE CredentialHash=@p1 AND MachineUniqueId=@p2`, credentialHash, machineID).Scan(&credentialID, &companyID, &credentialMachineID, &publicKeyText, &expiresAt, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
-		return httpapi.AgentAuth{}, errors.New("unknown agent credential")
+		return httpapi.AgentAuth{}, httpapi.ErrAgentAuthentication
 	}
 	if err != nil {
 		return httpapi.AgentAuth{}, err
 	}
 	if revoked.Valid || expiresAt.Before(time.Now().UTC()) {
-		return httpapi.AgentAuth{}, errors.New("agent credential is revoked or expired")
+		return httpapi.AgentAuth{}, httpapi.ErrAgentAuthentication
 	}
 
 	var nonceExists int
@@ -139,7 +167,7 @@ WHERE CredentialHash=@p1 AND MachineUniqueId=@p2`, credentialHash, machineID).Sc
 		return httpapi.AgentAuth{}, err
 	}
 	if nonceExists != 0 {
-		return httpapi.AgentAuth{}, errors.New("agent request replay detected")
+		return httpapi.AgentAuth{}, httpapi.ErrAgentAuthentication
 	}
 
 	publicKey, err := base64.StdEncoding.DecodeString(publicKeyText)
@@ -147,18 +175,18 @@ WHERE CredentialHash=@p1 AND MachineUniqueId=@p2`, credentialHash, machineID).Sc
 		publicKey, err = base64.RawStdEncoding.DecodeString(publicKeyText)
 	}
 	if err != nil || len(publicKey) != ed25519.PublicKeySize {
-		return httpapi.AgentAuth{}, errors.New("invalid agent public key")
+		return httpapi.AgentAuth{}, httpapi.ErrAgentAuthentication
 	}
 	signature, err := base64.RawURLEncoding.DecodeString(signatureText)
 	if err != nil || len(signature) != ed25519.SignatureSize {
 		signature, err = base64.StdEncoding.DecodeString(signatureText)
 	}
 	if err != nil || len(signature) != ed25519.SignatureSize {
-		return httpapi.AgentAuth{}, errors.New("invalid agent signature encoding")
+		return httpapi.AgentAuth{}, httpapi.ErrAgentAuthentication
 	}
 	canonical := strings.Join([]string{method, path, timestamp, nonce, bodyHash}, "\n")
 	if !ed25519.Verify(ed25519.PublicKey(publicKey), []byte(canonical), signature) {
-		return httpapi.AgentAuth{}, errors.New("agent signature is invalid")
+		return httpapi.AgentAuth{}, httpapi.ErrAgentAuthentication
 	}
 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO dbo.AgentRequestNonces (CredentialId, Nonce, UsedAt) VALUES (@p1,@p2,@p3)`, credentialID, nonce, time.Now().UTC()); err != nil {
@@ -175,13 +203,38 @@ func (store *SQLServer) RevokeAgentCredential(ctx context.Context, credentialHas
 	return err
 }
 
-func verifyAgentMachineContext(ctx context.Context, machineID uuid.UUID) error {
+func (store *SQLServer) verifyAgentMachineContext(ctx context.Context, machineID uuid.UUID) error {
 	auth, ok := httpapi.AgentAuthFromContext(ctx)
 	if !ok {
 		return nil
 	}
 	if auth.MachineUniqueID == uuid.Nil || auth.MachineUniqueID != machineID {
-		return errors.New("agent credential is not authorized for this machine")
+		return errAgentMachineUnauthorized
+	}
+	var companyID uuid.UUID
+	err := store.db.QueryRowContext(ctx, `
+SELECT su.UniqueId
+FROM dbo.Machines AS m
+JOIN dbo.StructureUnits AS su ON su.Id=m.CompanyId
+WHERE m.UniqueId=@p1`, machineID).Scan(&companyID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errAgentMachineUnauthorized
+	}
+	if err != nil {
+		return err
+	}
+	if auth.CompanyUniqueID == uuid.Nil || auth.CompanyUniqueID != companyID {
+		return errAgentCompanyUnauthorized
+	}
+	return nil
+}
+
+func validateEnrollmentMachine(codeCompany, existingCompany uuid.UUID, disabled bool) error {
+	if disabled {
+		return httpapi.ErrEnrollmentInvalid
+	}
+	if existingCompany != uuid.Nil && existingCompany != codeCompany {
+		return httpapi.ErrEnrollmentInvalid
 	}
 	return nil
 }

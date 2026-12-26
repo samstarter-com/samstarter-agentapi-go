@@ -12,8 +12,11 @@ import (
 )
 
 func (store *SQLServer) SetSoftware(ctx context.Context, request httpapi.SoftwareRequest) (httpapi.Response, error) {
-	if err := verifyAgentMachineContext(ctx, request.MachineUniqueID); err != nil {
-		return responseError(2, err.Error())
+	if err := store.verifyAgentMachineContext(ctx, request.MachineUniqueID); err != nil {
+		if errors.Is(err, errAgentMachineUnauthorized) || errors.Is(err, errAgentCompanyUnauthorized) {
+			return responseError(2, err.Error())
+		}
+		return response(14, "database operation failed", uuid.Nil), err
 	}
 	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {

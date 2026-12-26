@@ -153,7 +153,11 @@ func (store *SQLServer) AddMachine(ctx context.Context, request httpapi.MachineR
 		return responseError(2, "company unique id is required")
 	}
 
+	authenticated := false
+	authMachineID := uuid.Nil
 	if auth, ok := httpapi.AgentAuthFromContext(ctx); ok {
+		authenticated = true
+		authMachineID = auth.MachineUniqueID
 		if auth.CompanyUniqueID != companyID {
 			return responseError(2, "agent is not authorized for this company")
 		}
@@ -185,7 +189,41 @@ GROUP BY su.Id, a.MachineCount`, companyID).Scan(&companyPK, &machineLimit, &mac
 	if err != nil {
 		return response(2, "company lookup failed", uuid.Nil), fmt.Errorf("lookup company for machine registration: %w", err)
 	}
-	if machine.UniqueID == uuid.Nil && machineCount >= machineLimit {
+
+	machineID := machine.UniqueID
+	var machinePK int
+	var existingCompanyPK int
+	var disabled bool
+	machineIsNew := machineID == uuid.Nil
+	if machineID != uuid.Nil {
+		err = tx.QueryRowContext(ctx, `SELECT Id, IsDisabled, CompanyId FROM dbo.Machines WITH (UPDLOCK, HOLDLOCK) WHERE UniqueId=@p1`, machineID).Scan(&machinePK, &disabled, &existingCompanyPK)
+		if errors.Is(err, sql.ErrNoRows) {
+			var deleted bool
+			checkErr := tx.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.DeletedMachines WHERE UniqueId=@p1) THEN 1 ELSE 0 END`, machineID).Scan(&deleted)
+			if checkErr != nil {
+				return response(1, "machine status lookup failed", machineID), checkErr
+			}
+			if deleted {
+				return response(20, "machine is deleted", machineID), nil
+			}
+			if authenticated && machineID == authMachineID {
+				machineIsNew = true
+			} else {
+				return response(18, "machine does not exist", machineID), nil
+			}
+		} else if err != nil {
+			return response(1, "machine status lookup failed", machineID), err
+		} else {
+			machineIsNew = false
+			if !machineBelongsToCompany(existingCompanyPK, companyPK) {
+				return response(2, "machine belongs to a different company", machineID), nil
+			}
+			if disabled {
+				return response(21, "machine is disabled", machineID), nil
+			}
+		}
+	}
+	if machineIsNew && machineCount >= machineLimit {
 		return responseError(22, "machine registration quota exceeded")
 	}
 
@@ -199,12 +237,12 @@ GROUP BY su.Id, a.MachineCount`, companyID).Scan(&companyPK, &machineLimit, &mac
 	}
 
 	now := time.Now().UTC()
-	machineID := machine.UniqueID
-	var machinePK int
-	if machineID == uuid.Nil {
-		machineID, err = uuid.NewRandom()
-		if err != nil {
-			return response(1, "machine registration failed", uuid.Nil), fmt.Errorf("generate machine id: %w", err)
+	if machineIsNew {
+		if machineID == uuid.Nil {
+			machineID, err = uuid.NewRandom()
+			if err != nil {
+				return response(1, "machine registration failed", uuid.Nil), fmt.Errorf("generate machine id: %w", err)
+			}
 		}
 		err = tx.QueryRowContext(ctx, `
 INSERT INTO dbo.Machines
@@ -221,26 +259,6 @@ VALUES (@p1,@p2,@p3,@p4,@p5,@p6,@p7,@p8,@p9,@p10,@p9,@p11,0,@p11,@p11,NULL,NULL,
 			return response(1, "machine registration failed", uuid.Nil), fmt.Errorf("insert machine: %w", err)
 		}
 	} else {
-		var machinePK int
-		var disabled bool
-		err = tx.QueryRowContext(ctx, `SELECT Id, IsDisabled FROM dbo.Machines WITH (UPDLOCK, HOLDLOCK) WHERE UniqueId=@p1`, machineID).Scan(&machinePK, &disabled)
-		if errors.Is(err, sql.ErrNoRows) {
-			var deleted bool
-			checkErr := tx.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.DeletedMachines WHERE UniqueId=@p1) THEN 1 ELSE 0 END`, machineID).Scan(&deleted)
-			if checkErr != nil {
-				return response(1, "machine status lookup failed", machineID), checkErr
-			}
-			if deleted {
-				return response(20, "machine is deleted", machineID), nil
-			}
-			return response(18, "machine does not exist", machineID), nil
-		}
-		if err != nil {
-			return response(1, "machine status lookup failed", machineID), err
-		}
-		if disabled {
-			return response(21, "machine is disabled", machineID), nil
-		}
 		_, err = tx.ExecContext(ctx, `
 UPDATE dbo.Machines SET Name=@p1, MonitorCount=@p2, MonitorsSameDisplayFormat=@p3,
     MouseButtons=@p4, ScreenOrientation=@p5, ProcessorCount=@p6, MemoryTotalCapacity=@p7,
@@ -303,9 +321,19 @@ func insertNetworkAdapters(ctx context.Context, tx *sql.Tx, machineID int, adapt
 	return nil
 }
 
+func machineBelongsToCompany(existingCompanyPK, requestedCompanyPK int) bool {
+	return existingCompanyPK == requestedCompanyPK
+}
+
 func (store *SQLServer) GetMachineData(ctx context.Context, machineID uuid.UUID) (httpapi.DataResponse, error) {
-	if err := verifyAgentMachineContext(ctx, machineID); err != nil {
-		return httpapi.DataResponse{}, err
+	if err := store.verifyAgentMachineContext(ctx, machineID); err != nil {
+		if errors.Is(err, errAgentMachineUnauthorized) || errors.Is(err, errAgentCompanyUnauthorized) {
+			return httpapi.DataResponse{
+				Response:          response(2, err.Error(), uuid.Nil),
+				ObservedProcesses: []httpapi.ObservedProcess{},
+			}, nil
+		}
+		return httpapi.DataResponse{ObservedProcesses: []httpapi.ObservedProcess{}}, err
 	}
 	result := httpapi.DataResponse{ObservedProcesses: []httpapi.ObservedProcess{}}
 	var interval int
@@ -351,8 +379,11 @@ WHERE mop.MachineId=(SELECT Id FROM dbo.Machines WHERE UniqueId=@p1)`, machineID
 }
 
 func (store *SQLServer) SetMachineActivity(ctx context.Context, machineID uuid.UUID) (httpapi.Response, error) {
-	if err := verifyAgentMachineContext(ctx, machineID); err != nil {
-		return responseError(2, err.Error())
+	if err := store.verifyAgentMachineContext(ctx, machineID); err != nil {
+		if errors.Is(err, errAgentMachineUnauthorized) || errors.Is(err, errAgentCompanyUnauthorized) {
+			return responseError(2, err.Error())
+		}
+		return response(1, "database operation failed", machineID), err
 	}
 	return store.updateMachineActivity(ctx, machineID)
 }

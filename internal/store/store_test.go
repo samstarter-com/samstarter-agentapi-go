@@ -1,6 +1,10 @@
 package store
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/google/uuid"
+)
 
 func TestNormalizeConnectionString(t *testing.T) {
 	got, err := normalizeConnectionString("Server=database,1433;Database=SamStarter;User Id=sa;Password=local-secret;TrustServerCertificate=True;MultipleActiveResultSets=True")
@@ -24,4 +28,31 @@ func contains(value, substring string) bool {
 		}
 	}
 	return false
+}
+
+func TestMachineBelongsToCompany(t *testing.T) {
+	if !machineBelongsToCompany(10, 10) {
+		t.Fatal("machine in the requested company should be accepted")
+	}
+	if machineBelongsToCompany(10, 20) {
+		t.Fatal("machine in a different company should be rejected")
+	}
+}
+
+func TestValidateEnrollmentMachine(t *testing.T) {
+	companyA := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	companyB := uuid.MustParse("22222222-2222-4222-8222-222222222222")
+
+	if err := validateEnrollmentMachine(companyA, uuid.Nil, false); err != nil {
+		t.Fatalf("new machine should be accepted: %v", err)
+	}
+	if err := validateEnrollmentMachine(companyA, companyA, false); err != nil {
+		t.Fatalf("machine in the enrollment company should be accepted: %v", err)
+	}
+	if err := validateEnrollmentMachine(companyA, companyB, false); err == nil {
+		t.Fatal("machine in a different company should be rejected")
+	}
+	if err := validateEnrollmentMachine(companyA, companyA, true); err == nil {
+		t.Fatal("disabled machine should be rejected")
+	}
 }

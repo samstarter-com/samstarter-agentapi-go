@@ -97,7 +97,12 @@ func (server *Server) startEnrollment(writer http.ResponseWriter, request *http.
 	}
 	result, err := server.backend.StartEnrollment(request.Context(), payload)
 	if err != nil {
-		writeJSON(writer, http.StatusUnauthorized, EnrollmentStartResponse{Response: Response{Code: 1, Message: stringPointer("invalid or expired enrollment code")}})
+		if errors.Is(err, ErrEnrollmentInvalid) {
+			writeJSON(writer, http.StatusUnauthorized, EnrollmentStartResponse{Response: Response{Code: 1, Message: stringPointer("invalid or expired enrollment code")}})
+			return
+		}
+		log.Printf("agent enrollment start failed: %v", err)
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "enrollment service unavailable"})
 		return
 	}
 	writeJSON(writer, http.StatusOK, result)
@@ -144,7 +149,12 @@ func (server *Server) authorizeCompanyCheck(next http.HandlerFunc) http.HandlerF
 		}
 		auth, err := server.backend.VerifyAgentRequest(request.Context(), deviceID, credential, request.Method, canonicalPath, timestampText, nonce, bodyHash, signature)
 		if err != nil {
-			writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "agent credential or signature is invalid"})
+			if errors.Is(err, ErrAgentAuthentication) {
+				writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "agent credential or signature is invalid"})
+				return
+			}
+			log.Printf("agent authentication service failed: %v", err)
+			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "agent authentication service unavailable"})
 			return
 		}
 		ctx := context.WithValue(request.Context(), agentAuthContextKey, auth)
@@ -181,6 +191,13 @@ func (server *Server) addMachine(writer http.ResponseWriter, request *http.Reque
 func (server *Server) getMachineData(writer http.ResponseWriter, request *http.Request) {
 	machineID, ok := pathUUID(writer, request, "machineId")
 	if !ok {
+		return
+	}
+	if auth, ok := AgentAuthFromContext(request.Context()); ok && auth.MachineUniqueID != machineID {
+		writeJSON(writer, http.StatusOK, DataResponse{
+			Response:          Response{Code: 2, Message: stringPointer("agent is not authorized for this machine")},
+			ObservedProcesses: []ObservedProcess{},
+		})
 		return
 	}
 	result, err := server.backend.GetMachineData(request.Context(), machineID)
@@ -248,7 +265,8 @@ func (server *Server) setProcess(writer http.ResponseWriter, request *http.Reque
 func (server *Server) writeResponse(writer http.ResponseWriter, request *http.Request, result Response, err error) {
 	if err != nil {
 		log.Printf("agent API %s %s failed: %v", request.Method, request.URL.Path, err)
-		result = Response{Code: 1}
+		writeJSON(writer, http.StatusInternalServerError, Response{Code: 1, Message: stringPointer("agent API operation failed")})
+		return
 	}
 	writeJSON(writer, http.StatusOK, result)
 }

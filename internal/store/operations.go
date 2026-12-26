@@ -12,8 +12,11 @@ import (
 )
 
 func (store *SQLServer) SetOperationSystem(ctx context.Context, request httpapi.OperationSystemRequest) (httpapi.Response, error) {
-	if err := verifyAgentMachineContext(ctx, request.MachineUniqueID); err != nil {
-		return responseError(2, err.Error())
+	if err := store.verifyAgentMachineContext(ctx, request.MachineUniqueID); err != nil {
+		if errors.Is(err, errAgentMachineUnauthorized) || errors.Is(err, errAgentCompanyUnauthorized) {
+			return responseError(2, err.Error())
+		}
+		return response(6, "database operation failed", uuid.Nil), err
 	}
 	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
@@ -67,8 +70,11 @@ VALUES (@p1,@p2,@p3,@p4,@p5,@p6,@p7,@p8,@p8)`, osInfo.Name, osInfo.Version,
 }
 
 func (store *SQLServer) SetOperationMode(ctx context.Context, request httpapi.OperationModeRequest) (httpapi.Response, error) {
-	if err := verifyAgentMachineContext(ctx, request.MachineUniqueID); err != nil {
-		return responseError(2, err.Error())
+	if err := store.verifyAgentMachineContext(ctx, request.MachineUniqueID); err != nil {
+		if errors.Is(err, errAgentMachineUnauthorized) || errors.Is(err, errAgentCompanyUnauthorized) {
+			return responseError(2, err.Error())
+		}
+		return response(8, "database operation failed", uuid.Nil), err
 	}
 	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
@@ -137,8 +143,11 @@ func nullableEquals(value sql.NullString, expected string) bool {
 }
 
 func (store *SQLServer) SetUser(ctx context.Context, request httpapi.UserRequest) (httpapi.Response, error) {
-	if err := verifyAgentMachineContext(ctx, request.MachineUniqueID); err != nil {
-		return responseError(2, err.Error())
+	if err := store.verifyAgentMachineContext(ctx, request.MachineUniqueID); err != nil {
+		if errors.Is(err, errAgentMachineUnauthorized) || errors.Is(err, errAgentCompanyUnauthorized) {
+			return responseError(2, err.Error())
+		}
+		return response(15, "database operation failed", uuid.Nil), err
 	}
 	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 	if err != nil {
@@ -226,7 +235,9 @@ func (store *SQLServer) SetProcess(ctx context.Context, request httpapi.ProcessR
 SELECT mop.Id
 FROM dbo.MachineObservedProcesses AS mop
 JOIN dbo.Machines AS m ON m.Id=mop.MachineId
-WHERE mop.UniqueId=@p1 AND m.UniqueId=@p2`, request.Process.MachineObservableUniqueID, auth.MachineUniqueID).Scan(&observedID)
+JOIN dbo.StructureUnits AS su ON su.Id=m.CompanyId
+WHERE mop.UniqueId=@p1 AND m.UniqueId=@p2 AND su.UniqueId=@p3`,
+			request.Process.MachineObservableUniqueID, auth.MachineUniqueID, auth.CompanyUniqueID).Scan(&observedID)
 	} else {
 		err = store.db.QueryRowContext(ctx, `SELECT Id FROM dbo.MachineObservedProcesses WHERE UniqueId=@p1`, request.Process.MachineObservableUniqueID).Scan(&observedID)
 	}

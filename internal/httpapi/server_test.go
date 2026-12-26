@@ -14,15 +14,21 @@ import (
 )
 
 type fakeBackend struct {
-	readyErr error
-	company  uuid.UUID
-	machine  MachineRequest
-	called   map[string]int
+	readyErr      error
+	enrollmentErr error
+	verifyErr     error
+	mutationErr   error
+	company       uuid.UUID
+	machine       MachineRequest
+	called        map[string]int
 }
 
 func (backend *fakeBackend) Ready(context.Context) error { return backend.readyErr }
 func (backend *fakeBackend) StartEnrollment(_ context.Context, request EnrollmentStartRequest) (EnrollmentStartResponse, error) {
 	backend.count("enrollment.start")
+	if backend.enrollmentErr != nil {
+		return EnrollmentStartResponse{}, backend.enrollmentErr
+	}
 	machineID := request.MachineUniqueID
 	if machineID == uuid.Nil {
 		machineID = uuid.MustParse("11111111-1111-4111-8111-111111111111")
@@ -31,6 +37,9 @@ func (backend *fakeBackend) StartEnrollment(_ context.Context, request Enrollmen
 }
 func (backend *fakeBackend) VerifyAgentRequest(context.Context, string, string, string, string, string, string, string, string) (AgentAuth, error) {
 	backend.count("agent.verify")
+	if backend.verifyErr != nil {
+		return AgentAuth{}, backend.verifyErr
+	}
 	return AgentAuth{CompanyUniqueID: uuid.MustParse("22222222-2222-4222-8222-222222222222"), MachineUniqueID: uuid.MustParse("11111111-1111-4111-8111-111111111111")}, nil
 }
 func (backend *fakeBackend) CheckCompany(_ context.Context, id uuid.UUID) (int, error) {
@@ -41,6 +50,9 @@ func (backend *fakeBackend) CheckCompany(_ context.Context, id uuid.UUID) (int, 
 func (backend *fakeBackend) AddMachine(_ context.Context, request MachineRequest) (Response, error) {
 	backend.count("machine.put")
 	backend.machine = request
+	if backend.mutationErr != nil {
+		return Response{Code: 1}, backend.mutationErr
+	}
 	return Response{Code: 0, UniqueID: uuid.MustParse("11111111-1111-4111-8111-111111111111")}, nil
 }
 func (backend *fakeBackend) GetMachineData(context.Context, uuid.UUID) (DataResponse, error) {
@@ -197,5 +209,97 @@ func TestRejectsUnsupportedAPIVersion(t *testing.T) {
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/agent/api/machines/11111111-1111-4111-8111-111111111111?api-version=2.0", nil))
 	if response.Code != http.StatusBadRequest || backend.called["machine.get"] != 0 {
 		t.Fatalf("unsupported version response = %d, backend calls = %d", response.Code, backend.called["machine.get"])
+	}
+}
+
+func TestStrictMachineMismatchReturnsApplicationEnvelope(t *testing.T) {
+	backend := &fakeBackend{}
+	handler := NewWithEnrollment(backend, true)
+	request := httptest.NewRequest(http.MethodGet, "/agent/api/machines/33333333-3333-4333-8333-333333333333", nil)
+	request.Header.Set("X-Agent-Device-ID", "11111111-1111-4111-8111-111111111111")
+	request.Header.Set("X-Agent-Credential", "test-credential")
+	request.Header.Set("X-Agent-Timestamp", fmt.Sprintf("%d", time.Now().Unix()))
+	request.Header.Set("X-Agent-Nonce", "test-nonce")
+	request.Header.Set("X-Agent-Signature", "test-signature")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("mismatched machine response status = %d", response.Code)
+	}
+	if !strings.Contains(response.Body.String(), `"code":2`) || backend.called["machine.get"] != 0 {
+		t.Fatalf("mismatched machine response = %q, backend calls = %d", response.Body.String(), backend.called["machine.get"])
+	}
+}
+
+func TestRejectsInvalidJSONAndGUID(t *testing.T) {
+	backend := &fakeBackend{}
+	handler := New(backend)
+
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/agent/api/machines", strings.NewReader(`{"machine":`)))
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid JSON returned HTTP %d", response.Code)
+	}
+
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/agent/api/machines/not-a-guid", nil))
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("invalid GUID returned HTTP %d", response.Code)
+	}
+}
+
+func TestEnrollmentAndAuthenticationOperationalErrors(t *testing.T) {
+	backend := &fakeBackend{}
+	handler := NewWithEnrollment(backend, true)
+
+	backend.enrollmentErr = ErrEnrollmentInvalid
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/agent/api/enrollment/start", strings.NewReader(`{"enrollmentCode":"bad","publicKey":"base64-public-key"}`)))
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid enrollment returned HTTP %d", response.Code)
+	}
+
+	backend.enrollmentErr = errors.New("database unavailable")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/agent/api/enrollment/start", strings.NewReader(`{"enrollmentCode":"bad","publicKey":"base64-public-key"}`)))
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("enrollment database failure returned HTTP %d", response.Code)
+	}
+
+	backend.verifyErr = ErrAgentAuthentication
+	request := httptest.NewRequest(http.MethodPut, "/agent/api/machines", strings.NewReader(`{"machine":{"companyUniqueId":"22222222-2222-4222-8222-222222222222","networkAdapters":[]}}`))
+	request.Header.Set("X-Agent-Device-ID", "11111111-1111-4111-8111-111111111111")
+	request.Header.Set("X-Agent-Credential", "test-credential")
+	request.Header.Set("X-Agent-Timestamp", fmt.Sprintf("%d", time.Now().Unix()))
+	request.Header.Set("X-Agent-Nonce", "test-nonce")
+	request.Header.Set("X-Agent-Signature", "test-signature")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid agent credential returned HTTP %d", response.Code)
+	}
+
+	backend.verifyErr = errors.New("database unavailable")
+	request = httptest.NewRequest(http.MethodPut, "/agent/api/machines", strings.NewReader(`{"machine":{"companyUniqueId":"22222222-2222-4222-8222-222222222222","networkAdapters":[]}}`))
+	request.Header.Set("X-Agent-Device-ID", "11111111-1111-4111-8111-111111111111")
+	request.Header.Set("X-Agent-Credential", "test-credential")
+	request.Header.Set("X-Agent-Timestamp", fmt.Sprintf("%d", time.Now().Unix()))
+	request.Header.Set("X-Agent-Nonce", "test-nonce")
+	request.Header.Set("X-Agent-Signature", "test-signature")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("authentication database failure returned HTTP %d", response.Code)
+	}
+}
+
+func TestMutationOperationalErrorReturns500(t *testing.T) {
+	backend := &fakeBackend{mutationErr: errors.New("database unavailable")}
+	handler := New(backend)
+	body := `{"machine":{"companyUniqueId":"22222222-2222-4222-8222-222222222222","networkAdapters":[]}}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/agent/api/machines", strings.NewReader(body)))
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("mutation database failure returned HTTP %d", response.Code)
 	}
 }
